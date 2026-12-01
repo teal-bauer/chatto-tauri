@@ -198,10 +198,12 @@ const NOTIFICATION_BRIDGE_JS: &str = r#"
         } catch (_) { return window.location.origin; }
     }
 
-    // Looks up the bearer token for a remote server by origin, from the web
-    // app's own server registry (localStorage 'chatto:instances'). The origin
-    // server uses cookie auth and is not in scope here; this is only consulted
-    // for remote servers.
+    // Looks up the bearer token for a remote server by origin. The web app's
+    // server catalogue (localStorage 'chatto:instances') maps the origin to a
+    // server ID. The current credentials live in 'chatto:i:<id>:authentication';
+    // the catalogue's token is a snapshot that goes stale after each refresh
+    // rotation, so it is used only when no authentication record exists. The
+    // origin server uses cookie auth and is not in scope here.
     function __chattoTokenForOrigin(origin) {
         try {
             var raw = window.localStorage.getItem('chatto:instances');
@@ -213,7 +215,13 @@ const NOTIFICATION_BRIDGE_JS: &str = r#"
                 if (!s || !s.url) continue;
                 var o;
                 try { o = new URL(s.url).origin; } catch (_) { continue; }
-                if (o === origin) return s.token || null;
+                if (o !== origin) continue;
+                var auth = s.id ? window.localStorage.getItem('chatto:i:' + s.id + ':authentication') : null;
+                if (auth !== null) {
+                    var record = JSON.parse(auth);
+                    return (record && typeof record.token === 'string' && record.token) || null;
+                }
+                return s.token || null;
             }
         } catch (_) {}
         return null;
