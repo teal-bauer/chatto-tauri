@@ -22,6 +22,17 @@ static CONFIGURED_ORIGIN_HOST: Mutex<Option<String>> = Mutex::new(None);
 
 const DEFAULT_SERVER_URL: &str = "https://chat.chatto.run";
 
+// Chatto servers accept this exact callback for the built-in `chatto://desktop`
+// OAuth client.
+const BROWSER_AUTHORIZATION_CLIENT_ID: &str = "chatto://desktop";
+const BROWSER_AUTHORIZATION_CALLBACK: &str = "chatto://desktop/servers/callback?mode=popup";
+const BROWSER_AUTHORIZATION_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+// States of system-browser sign-ins that wait for their callback. A callback
+// whose state is not listed here is dropped: a cold start or a reloaded page
+// no longer has the PKCE verifier.
+static BROWSER_AUTHORIZATIONS: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+
 const NOTIFICATION_BRIDGE_JS: &str = r#"
 (function() {
     if (window.__chattoNotificationBridged) return;
@@ -679,92 +690,59 @@ const EXTERNAL_LINK_JS: &str = r#"
     if (window.__chattoExternalLinks) return;
     window.__chattoExternalLinks = true;
 
-    var oauthReturnKey = 'chatto:tauri:oauth-return:v1';
-    var oauthFlowKey = 'chatto:oauth:flow';
-    var oauthReturnTTL = 5 * 60 * 1000;
-
-    // The web frontend owns code exchange and session registration. Run its
-    // full-page callback locally, but keep the registered redirect URI on the
-    // wire in both the authorize request and the one matching token request.
-    function resumeMainWindowAuthorization() {
-        try {
-            var callback = new URL(window.location.href);
-            if (callback.pathname !== '/servers/callback' ||
-                    callback.searchParams.get('mode') !== 'popup') return;
-            var raw = window.sessionStorage.getItem(oauthReturnKey);
-            window.sessionStorage.removeItem(oauthReturnKey);
-            if (!raw) return;
-            var record = JSON.parse(raw);
-            var flow = JSON.parse(window.sessionStorage.getItem(oauthFlowKey));
-            var code = callback.searchParams.get('code');
-            var error = callback.searchParams.get('error');
-            if (!record || !flow || typeof record.createdAt !== 'number' ||
-                    !isFinite(record.createdAt) || record.createdAt > Date.now() ||
-                    Date.now() - record.createdAt > oauthReturnTTL ||
-                    typeof record.redirectUri !== 'string' ||
-                    typeof flow.state !== 'string' || !flow.state ||
-                    record.state !== flow.state || record.clientId !== flow.clientId ||
-                    record.remoteUrl !== flow.remoteUrl ||
-                    callback.searchParams.getAll('state').length !== 1 ||
-                    callback.searchParams.get('state') !== flow.state ||
-                    callback.searchParams.getAll('mode').length !== 1 ||
-                    callback.searchParams.getAll('code').length > 1 ||
-                    callback.searchParams.getAll('error').length > 1 ||
-                    (!code && !error) || (code && error)) return;
-            var redirect = new URL(record.redirectUri);
-            if (redirect.origin !== callback.origin || redirect.pathname !== callback.pathname ||
-                    redirect.searchParams.get('mode') !== 'popup' || redirect.hash ||
-                    redirect.username || redirect.password) return;
-            if (typeof flow.remoteUrl !== 'string' || typeof flow.clientId !== 'string' ||
-                    typeof flow.verifier !== 'string' || !flow.verifier) return;
-            var tokenUrl = new URL(flow.remoteUrl + '/oauth/token');
-            if (tokenUrl.protocol !== 'https:' && tokenUrl.protocol !== 'http:') return;
-            var fullPageRedirect = callback.origin + callback.pathname;
-            callback.searchParams.delete('mode');
-            window.history.replaceState(window.history.state, '', callback.href);
-            if (!code) return;
-            var originalFetch = window.fetch;
-            var pendingExchange = true;
-            function restoreFetch() {
-                pendingExchange = false;
-                if (window.fetch === exchangeFetch) window.fetch = originalFetch;
-                flow = record = code = null;
-            }
-            var exchangeFetch = function(input, init) {
-                if (pendingExchange && input === flow.remoteUrl + '/oauth/token' &&
-                        init && init.method === 'POST' && typeof init.body === 'string') {
-                    var body;
-                    try { body = JSON.parse(init.body); } catch (_) {}
-                    if (body && body.grant_type === 'authorization_code' && body.code === code &&
-                            body.client_id === flow.clientId && body.code_verifier === flow.verifier &&
-                            body.redirect_uri === fullPageRedirect) {
-                        body.redirect_uri = record.redirectUri;
-                        init = Object.assign({}, init, { body: JSON.stringify(body) });
-                        window.clearTimeout(restoreTimer);
-                        restoreFetch();
-                    }
-                }
-                return originalFetch.call(window, input, init);
-            };
-            window.fetch = exchangeFetch;
-            var restoreTimer = window.setTimeout(restoreFetch, oauthReturnTTL);
-        } catch (_) {}
-    }
-    resumeMainWindowAuthorization();
-
-    // Main-window OAuth fallback (see the window.open shim below): the
-    // provider callback lands in this window after the flow completed here,
-    // with no opener or BroadcastChannel listener left to receive a popup
-    // handoff. The provider session cookie is already established, so finish
-    // by reloading the app root, whose session state picks the new session
-    // up. Delayed so a real popup (if the platform ever opens one) gets to
-    // deliver its handoff first; by then it has normally closed itself.
-    try {
-        var cbUrl = new URL(window.location.href);
-        if (cbUrl.pathname === '/servers/callback' && cbUrl.searchParams.get('mode') === 'provider') {
-            window.setTimeout(function() { window.location.replace(cbUrl.origin + '/'); }, 3000);
+    // Remote-server sign-in runs in the system browser, like the official
+    // desktop app: the frontend keeps its PKCE verifier in memory and asks the
+    // host for the `chatto://desktop/servers/callback?mode=popup` callback of
+    // one authorization request. Rust validates the request, opens the
+    // browser, and hands back only a callback whose state is still pending.
+    // The frontend checks the callback's state and issuer before it exchanges
+    // the code.
+    (function() {
+        if (!window.__TAURI_INTERNALS__) return;
+        var pending = {};
+        function settle(state) {
+            var request = pending[state];
+            delete pending[state];
+            if (request) window.clearTimeout(request.timer);
+            return request;
         }
-    } catch (e) {}
+        function cancel(state) {
+            var request = settle(state);
+            if (!request) return;
+            window.__TAURI_INTERNALS__.invoke('browser_authorization_cancel', { state: state })
+                .catch(function() {});
+            request.reject(new Error('Browser sign-in ended.'));
+        }
+        // Called by Rust with a callback URL for a pending state.
+        Object.defineProperty(window, '__chattoBrowserAuthorizationCallback', {
+            value: function(callback) {
+                var state;
+                try { state = new URL(callback).searchParams.get('state'); } catch (_) { return; }
+                var request = state && settle(state);
+                if (request) request.resolve(callback);
+            }
+        });
+        var bridge = window.chattoDesktop || {};
+        bridge.browserAuthorization = Object.freeze({
+            start: function(origin, url) {
+                return new Promise(function(resolve, reject) {
+                    var state = new URL(url).searchParams.get('state');
+                    if (!state || pending[state]) throw new Error('Invalid browser sign-in request.');
+                    pending[state] = {
+                        resolve: resolve,
+                        reject: reject,
+                        timer: window.setTimeout(function() { cancel(state); }, 5 * 60 * 1000)
+                    };
+                    window.__TAURI_INTERNALS__.invoke('browser_authorization_start', { origin: origin, url: url })
+                        .catch(function() {
+                            if (settle(state)) reject(new Error('Browser sign-in could not start.'));
+                        });
+                });
+            },
+            cancel: cancel
+        });
+        window.chattoDesktop = bridge;
+    })();
 
     var serverHost = window.location.hostname;
     // Updated by check_instance_flow on page load. While true, the page is on a
@@ -806,8 +784,8 @@ const EXTERNAL_LINK_JS: &str = r#"
         return null;
     }
 
-    // Keep the PKCE flow's sessionStorage in this webview. Record the exact
-    // registered redirect so the callback can use the frontend's full-page path.
+    // Tauri has no browser popups. Run a same-origin launch page's target in
+    // this webview, for authorization windows other than remote sign-in.
     function mainWindowAuthorization(launchKey) {
         var poll = null;
         var deadline = Date.now() + 5 * 60 * 1000;
@@ -828,31 +806,6 @@ const EXTERNAL_LINK_JS: &str = r#"
             var target = new URL(value, window.location.href);
             if (target.protocol !== 'https:' && target.protocol !== 'http:') {
                 throw new Error('Unsupported authorization URL.');
-            }
-            var redirect = target.searchParams.get('redirect_uri');
-            if (redirect) {
-                var callback = new URL(redirect);
-                if (callback.origin === window.location.origin &&
-                        callback.pathname === '/servers/callback' &&
-                        callback.searchParams.get('mode') === 'popup') {
-                    var flow = JSON.parse(window.sessionStorage.getItem(oauthFlowKey));
-                    if (!flow || flow.state !== target.searchParams.get('state') ||
-                            flow.clientId !== target.searchParams.get('client_id') ||
-                            new URL(flow.remoteUrl).origin !== target.origin) {
-                        throw new Error('Invalid authorization flow.');
-                    }
-                    var record = JSON.stringify({
-                        state: flow.state,
-                        clientId: flow.clientId,
-                        remoteUrl: flow.remoteUrl,
-                        redirectUri: redirect,
-                        createdAt: Date.now()
-                    });
-                    window.sessionStorage.setItem(oauthReturnKey, record);
-                    if (window.sessionStorage.getItem(oauthReturnKey) !== record) {
-                        throw new Error('Authorization return state could not be saved.');
-                    }
-                }
             }
             href = target.href;
             cleanup();
@@ -1041,6 +994,117 @@ fn check_instance_flow(url: String) -> Result<bool, String> {
         // Origin unknown (window not built yet), default to externalizing.
         None => false,
     })
+}
+
+// Opens one remote-server authorization request in the system browser. The
+// request must target the given server, use the built-in desktop client and
+// its callback, and carry a state that is not already waiting.
+#[tauri::command]
+fn browser_authorization_start(
+    app: tauri::AppHandle,
+    origin: String,
+    url: String,
+) -> Result<(), String> {
+    let state = validate_browser_authorization(&origin, &url)?;
+    {
+        let mut pending = BROWSER_AUTHORIZATIONS.lock().map_err(|e| e.to_string())?;
+        pending.retain(|(_, started)| started.elapsed() < BROWSER_AUTHORIZATION_TTL);
+        if pending.iter().any(|(s, _)| *s == state) {
+            return Err("Invalid browser sign-in request.".into());
+        }
+        pending.push((state.clone(), std::time::Instant::now()));
+    }
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url(&url, None::<&str>).map_err(|e| {
+        browser_authorization_cancel(state);
+        e.to_string()
+    })
+}
+
+#[tauri::command]
+fn browser_authorization_cancel(state: String) {
+    if let Ok(mut pending) = BROWSER_AUTHORIZATIONS.lock() {
+        pending.retain(|(s, _)| *s != state);
+    }
+}
+
+fn validate_browser_authorization(origin: &str, url: &str) -> Result<String, String> {
+    let invalid = || "Invalid browser sign-in request.".to_string();
+    let origin: tauri::Url = origin.parse().map_err(|_| invalid())?;
+    let url: tauri::Url = url.parse().map_err(|_| invalid())?;
+    let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+        || url.host_str().is_some_and(|h| h.ends_with(".localhost"));
+    let state = single_query_value(&url, "state")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid)?;
+    if url.origin() != origin.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || !(url.scheme() == "https" || (url.scheme() == "http" && local))
+        || single_query_value(&url, "client_id").as_deref() != Some(BROWSER_AUTHORIZATION_CLIENT_ID)
+        || single_query_value(&url, "redirect_uri").as_deref() != Some(BROWSER_AUTHORIZATION_CALLBACK)
+    {
+        return Err(invalid());
+    }
+    Ok(state)
+}
+
+// The value of a query parameter that occurs exactly once.
+fn single_query_value(url: &tauri::Url, name: &str) -> Option<String> {
+    let mut values = url.query_pairs().filter(|(k, _)| k == name).map(|(_, v)| v.into_owned());
+    match (values.next(), values.next()) {
+        (Some(value), None) => Some(value),
+        _ => None,
+    }
+}
+
+// Returns the state of a well-formed sign-in callback deep link, or None for
+// any other URL.
+fn browser_authorization_callback_state(url: &tauri::Url) -> Option<String> {
+    if url.scheme() != "chatto"
+        || url.host_str() != Some("desktop")
+        || url.path() != "/servers/callback"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || single_query_value(url, "mode").as_deref() != Some("popup")
+    {
+        return None;
+    }
+    single_query_value(url, "state").filter(|s| !s.is_empty())
+}
+
+// Hands a callback to the waiting frontend if its state is pending. Returns
+// whether the URL was a sign-in callback, accepted or not, so callers never
+// navigate to one.
+fn accept_browser_authorization(app: &tauri::AppHandle, url: &tauri::Url) -> bool {
+    if url.scheme() == "chatto" && url.host_str() == Some("desktop") && url.path() == "/servers/callback" {
+        let accepted = browser_authorization_callback_state(url).is_some_and(|state| {
+            BROWSER_AUTHORIZATIONS.lock().is_ok_and(|mut pending| {
+                pending.retain(|(_, started)| started.elapsed() < BROWSER_AUTHORIZATION_TTL);
+                let before = pending.len();
+                pending.retain(|(s, _)| *s != state);
+                pending.len() < before
+            })
+        });
+        if accepted {
+            if let Some(window) = app.get_webview_window("main") {
+                let callback = serde_json::to_string(url.as_str()).expect("string serializes");
+                let _ = window.eval(format!(
+                    "window.__chattoBrowserAuthorizationCallback && window.__chattoBrowserAuthorizationCallback({callback});"
+                ));
+                #[cfg(desktop)]
+                {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+        }
+        return true;
+    }
+    false
 }
 
 #[tauri::command]
@@ -1589,6 +1653,9 @@ fn deep_link_to_web_url(app: &tauri::AppHandle, url: &tauri::Url) -> Option<taur
 
 // Navigate the main window to a `chatto://` deep link's web equivalent.
 fn handle_deep_link(app: &tauri::AppHandle, url: &tauri::Url) {
+    if accept_browser_authorization(app, url) {
+        return;
+    }
     match deep_link_to_web_url(app, url) {
         Some(target) => {
             if let Some(window) = app.get_webview_window("main") {
@@ -1694,6 +1761,8 @@ pub fn run() {
         get_autostart_enabled,
         set_autostart_enabled,
         check_instance_flow,
+        browser_authorization_start,
+        browser_authorization_cancel,
         set_badge,
         check_update,
         install_update,
@@ -1709,8 +1778,22 @@ pub fn run() {
         get_notifications_enabled,
         set_notifications_enabled,
         check_instance_flow,
+        browser_authorization_start,
+        browser_authorization_cancel,
         set_badge,
     ]);
+
+    // A sign-in callback launches a second process on Linux and Windows. The
+    // single-instance plugin forwards its deep link to this process and must
+    // be registered first.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
 
     let builder = builder
         .plugin(tauri_plugin_opener::init())
@@ -1746,8 +1829,9 @@ pub fn run() {
             // web equivalent and navigate the main window.
             let app_handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| {
+                // Never log these URLs: a sign-in callback carries an
+                // authorization code.
                 let urls = event.urls();
-                eprintln!("deep link opened: {:?}", urls);
                 if let Some(url) = urls.first() {
                     handle_deep_link(&app_handle, url);
                 }
@@ -1767,7 +1851,6 @@ pub fn run() {
             // Cold-start deep link: the app was launched by a chatto:// URL.
             // Handle after the window exists so navigation lands.
             if let Some(urls) = app.deep_link().get_current()? {
-                eprintln!("launched via deep link: {:?}", urls);
                 if let Some(url) = urls.first() {
                     handle_deep_link(app.handle(), url);
                 }

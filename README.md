@@ -15,7 +15,8 @@ It loads your Chatto server in a native webview and adds the things a browser ta
 - **Auto-start at login** (desktop).
 - **Auto-updater** (desktop): checks GitHub Releases and installs in place.
 - **Deep links**: `chatto://` opens the matching room.
-- **External links** open in the system browser. The add-server OAuth flow stays inside the webview so the redirect chain completes.
+- **External links** open in the system browser.
+- **Remote-server sign-in** opens the server's OAuth page in the system browser, so providers can use the browser's existing sessions and passkeys. The server returns to the app through `chatto://desktop/servers/callback`; the app accepts that link only while the sign-in that requested it is still waiting.
 - **Unread badge** on the dock/taskbar, driven by the web app's Badging API.
 - **Window state** persists across restarts (desktop). Android runs edge-to-edge with keyboard-aware insets.
 
